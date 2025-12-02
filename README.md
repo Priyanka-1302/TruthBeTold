@@ -6,11 +6,11 @@
 **TruthGuardAI** (also known as TruthBeTold) is an advanced AI-powered misinformation detection system designed for real-time crisis response. It leverages cutting-edge artificial intelligence, natural language processing, and multi-agent systems to identify, verify, and flag misinformation in real-time during emergencies.
 
 The system helps:
-- Detect false, misleading, or unverified claims
-- Provide real-time fact-checking capabilities
-- Support crisis management and emergency response teams
-- Deliver verified, trusted information during critical situations
-- Reduce information spread and public panic
+- Detect false, misleading, or unverified claims.
+- Provide real-time fact-checking capabilities.
+- Support crisis management and emergency response teams.
+- Deliver verified, trusted information during critical situations.
+- Reduce information spread and public panic.
 
 ---
 
