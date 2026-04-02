@@ -343,21 +343,23 @@ def serve(path):
         return send_from_directory(static_folder, 'index.html')
     return jsonify({"status": "running", "message": "TruthBeTold API is running."})
 
+from seed_data import seed_initial_data
+import time
+import threading
+
+# Run seed data in background so it executes regardless of __main__ or Gunicorn
+def delayed_seed():
+    time.sleep(2)
+    try:
+        seed_initial_data()
+    except Exception as e:
+        log(f"Error seeding initial data: {e}")
+
+seed_thread = threading.Thread(target=delayed_seed)
+seed_thread.daemon = True
+seed_thread.start()
+
 if __name__ == '__main__':
-    from seed_data import seed_initial_data
-    
-    import time
-    def delayed_seed():
-        time.sleep(2)
-        try:
-            seed_initial_data()
-        except Exception as e:
-            log(f"Error seeding initial data: {e}")
-    
-    seed_thread = threading.Thread(target=delayed_seed)
-    seed_thread.daemon = True
-    seed_thread.start()
-    
     port = int(os.environ.get('API_PORT', os.environ.get('PORT', 5001)))
     log(f"serving on port {port}")
     app.run(host='0.0.0.0', port=port, debug=False)
