@@ -2,7 +2,7 @@ import os
 import json
 import threading
 from datetime import datetime
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, abort
 from flask_cors import CORS
 from dotenv import load_dotenv
 
@@ -67,6 +67,19 @@ def get_agent_activity():
         log(f"Error fetching agent activity: {e}")
         return jsonify({"error": "Failed to fetch agent activity"}), 500
 
+@app.route('/api/claims', methods=['GET'])
+def get_claims():
+    try:
+        category = request.args.get('category')
+        if category and category != 'all':
+            claims = storage.get_claims_by_category(category)
+        else:
+            claims = storage.get_all_claims()
+        return jsonify([c.to_dict() for c in claims])
+    except Exception as e:
+        log(f"Error fetching claims: {e}")
+        return jsonify({"error": "Failed to fetch claims"}), 500
+
 @app.route('/api/claims/recent', methods=['GET'])
 def get_recent_claims():
     try:
@@ -75,6 +88,21 @@ def get_recent_claims():
     except Exception as e:
         log(f"Error fetching recent claims: {e}")
         return jsonify({"error": "Failed to fetch recent claims"}), 500
+
+@app.route('/api/claims/<claim_id>', methods=['GET'])
+def get_claim(claim_id):
+    try:
+        claim = storage.get_claim(claim_id)
+        if not claim:
+            return jsonify({"error": "Claim not found"}), 404
+        verifications = storage.get_verifications_by_claim(claim_id)
+        return jsonify({
+            "claim": claim.to_dict(),
+            "verifications": [v.to_dict() for v in verifications],
+        })
+    except Exception as e:
+        log(f"Error fetching claim {claim_id}: {e}")
+        return jsonify({"error": "Failed to fetch claim"}), 500
 
 @app.route('/api/news', methods=['GET'])
 def get_news():
@@ -286,13 +314,34 @@ def create_claim():
         log(f"Error creating claim: {e}")
         return jsonify({"error": "Failed to create claim"}), 500
 
+# Catch-all for unknown /api/* routes — return proper JSON 404
+@app.route('/api/<path:path>', methods=['GET', 'POST', 'PUT', 'DELETE'])
+def api_not_found(path):
+    return jsonify({"error": f"API endpoint /api/{path} not found"}), 404
+
 @app.route('/', defaults={'path': ''})
 @app.route('/<path:path>')
 def serve(path):
-    static_folder = app.static_folder or '../client/dist'
+    static_folder = app.static_folder
+    if not static_folder or not os.path.isdir(static_folder):
+        return jsonify({
+            "status": "running",
+            "message": "TruthBeTold API is running. Frontend not built yet.",
+            "api_endpoints": [
+                "/api/stats",
+                "/api/claims",
+                "/api/claims/recent",
+                "/api/trust-cards",
+                "/api/agent-activity",
+                "/api/news",
+            ]
+        })
     if path and os.path.exists(os.path.join(static_folder, path)):
         return send_from_directory(static_folder, path)
-    return send_from_directory(static_folder, 'index.html')
+    index_path = os.path.join(static_folder, 'index.html')
+    if os.path.exists(index_path):
+        return send_from_directory(static_folder, 'index.html')
+    return jsonify({"status": "running", "message": "TruthBeTold API is running."})
 
 if __name__ == '__main__':
     from seed_data import seed_initial_data
