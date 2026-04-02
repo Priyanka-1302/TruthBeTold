@@ -12,8 +12,10 @@ RUN npm ci
 # Copy source files and build
 COPY client/ ./client/
 COPY shared/ ./shared/
-COPY attached_assets/ ./attached_assets/
 COPY vite.config.ts tsconfig.json tailwind.config.ts postcss.config.js components.json ./
+
+# Create empty attached_assets dir (referenced in vite alias but unused)
+RUN mkdir -p attached_assets
 RUN npm run build
 
 # ============================================
@@ -41,13 +43,14 @@ COPY --from=frontend-build /app/dist/public/ ./dist/public/
 # Set environment variables
 ENV FLASK_ENV=production
 ENV PYTHONUNBUFFERED=1
+ENV PORT=5001
 
-# Expose port
-EXPOSE 5001
+# Expose port (Render sets PORT dynamically)
+EXPOSE $PORT
 
 # Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:5001/api/stats')" || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT}/api/stats')" || exit 1
 
-# Start with gunicorn for production
-CMD ["gunicorn", "--bind", "0.0.0.0:5001", "--workers", "2", "--timeout", "120", "--chdir", "backend", "app:app"]
+# Start with gunicorn — use shell form so $PORT is expanded at runtime
+CMD gunicorn --bind 0.0.0.0:$PORT --workers 2 --timeout 120 --chdir backend app:app
