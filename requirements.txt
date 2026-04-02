@@ -15,8 +15,9 @@ Werkzeug>=3.0.0                       # WSGI utility library for Python web deve
 # ============================================================================
 # AI & MACHINE LEARNING - CrewAI Ecosystem
 # ============================================================================
-crewai==1.6.0                         # Multi-agent AI orchestration framework
+crewai[google-genai]==1.6.0            # Multi-agent AI orchestration framework + Gemini provider
 google-generativeai>=0.7.0            # Google Generative AI API client
+litellm>=1.0.0                        # LLM proxy used by crewai for Gemini
 langchain>=0.1.0                      # LLM and data augmented applications
 langchain-community>=0.1.0            # Community contributed integrations for LangChain
 pydantic>=2.0.0                       # Data validation using Python type annotations
