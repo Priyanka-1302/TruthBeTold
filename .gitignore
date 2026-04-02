@@ -9,8 +9,15 @@ __pycache__/
 # Node
 node_modules/
 
+# Build output
+dist/
+
 # System
 .local/
 
 # Logs
 *.log
+
+# Database
+*.db
+*.sqlite3

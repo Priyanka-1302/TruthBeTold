@@ -11,7 +11,15 @@ load_dotenv()
 from storage import storage
 from ai_agents import verification_system
 
-app = Flask(__name__, static_folder='../client/dist', static_url_path='')
+import pathlib
+
+# Determine static folder: dist/public in production, client/dist in legacy
+_project_root = pathlib.Path(__file__).resolve().parent.parent
+_static_folder = _project_root / 'dist' / 'public'
+if not _static_folder.exists():
+    _static_folder = _project_root / 'client' / 'dist'
+
+app = Flask(__name__, static_folder=str(_static_folder), static_url_path='')
 CORS(app)
 
 def log(message: str, source: str = "flask"):
