@@ -1,375 +1,569 @@
+"""
+TruthBeTold — Multi-Agent Verification System
+Uses CrewAI + Google Gemini for AI-powered fact-checking
+with SerpAPI for real-time web search evidence.
+"""
+
 import os
 import json
 import re
 import requests
+import traceback
 from typing import Dict, Any, List, Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
-from crewai import Agent, Task, Crew, LLM
+from dotenv import load_dotenv
+load_dotenv()
 
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+SERPAPI_API_KEY = os.environ.get("SERPAPI_API_KEY", "")
 
-def get_gemini_llm():
-    """Get the Gemini LLM instance for CrewAI."""
-    if not GOOGLE_API_KEY:
-        return None
-    return LLM(
-        model="gemini/gemini-2.0-flash",
-        api_key=GOOGLE_API_KEY,
-        temperature=0.7,
-    )
 
-def search_facts(query: str) -> Dict[str, Any]:
-    """Search the web for facts related to a query using DuckDuckGo."""
-    try:
-        search_query = quote_plus(query)
-        results: List[Dict[str, str]] = []
-        summary = ""
+# ============================================================================
+# STEP 1: Web Search via SerpAPI
+# ============================================================================
 
+def search_with_serpapi(query: str, num: int = 5) -> Dict[str, Any]:
+    """Search the web using SerpAPI for real, dynamic results."""
+    sources: List[Dict[str, str]] = []
+    summary = ""
+
+    if SERPAPI_API_KEY:
         try:
-            response = requests.get(
-                f"https://api.duckduckgo.com/?q={search_query}&format=json&skip_disambig=1&no_html=1",
-                timeout=8
+            resp = requests.get(
+                "https://serpapi.com/search.json",
+                params={
+                    "q": query,
+                    "api_key": SERPAPI_API_KEY,
+                    "engine": "google",
+                    "num": num,
+                    "gl": "us",
+                    "hl": "en",
+                },
+                timeout=15,
             )
-            
-            if response.ok:
-                data = response.json()
-                
-                if data.get("AbstractText"):
-                    summary = data["AbstractText"]
-                    results.append({
-                        "name": "DuckDuckGo",
-                        "url": f"https://duckduckgo.com/?q={search_query}",
-                        "snippet": data["AbstractText"]
+            if resp.ok:
+                data = resp.json()
+
+                # Answer box / knowledge graph
+                ab = data.get("answer_box", {})
+                summary = ab.get("answer") or ab.get("snippet") or ab.get("result", "")
+                if not summary:
+                    kg = data.get("knowledge_graph", {})
+                    summary = kg.get("description", "")
+
+                # Organic results
+                for item in data.get("organic_results", [])[:num]:
+                    link = item.get("link", "")
+                    if not link:
+                        continue
+                    try:
+                        host = urlparse(link).hostname or "Web"
+                        host = host.replace("www.", "")
+                    except Exception:
+                        host = "Web"
+
+                    sources.append({
+                        "name": host,
+                        "url": link,
+                        "title": item.get("title", ""),
+                        "snippet": (item.get("snippet") or "")[:250],
                     })
-                
-                related_topics = data.get("RelatedTopics", [])
-                if isinstance(related_topics, list):
-                    for topic in related_topics[:3]:
-                        if isinstance(topic, dict) and topic.get("FirstURL") and topic.get("Text"):
-                            try:
-                                from urllib.parse import urlparse
-                                parsed = urlparse(topic["FirstURL"])
-                                hostname = parsed.hostname or ""
-                                hostname = hostname.replace("www.", "")
-                                results.append({
-                                    "name": hostname,
-                                    "url": topic["FirstURL"],
-                                    "snippet": topic["Text"][:150]
-                                })
-                            except Exception:
-                                pass
+
+                if not summary and sources:
+                    summary = sources[0].get("snippet", "")
+
+                print(f"[serpapi] ✅ Found {len(sources)} results for: {query[:50]}...")
+            else:
+                print(f"[serpapi] ⚠ HTTP {resp.status_code} for: {query[:50]}")
+        except Exception as e:
+            print(f"[serpapi] ❌ Error: {e}")
+
+    # DuckDuckGo fallback
+    if not sources:
+        try:
+            resp = requests.get(
+                f"https://api.duckduckgo.com/?q={quote_plus(query)}&format=json&skip_disambig=1&no_html=1",
+                timeout=8,
+            )
+            if resp.ok:
+                d = resp.json()
+                if d.get("AbstractText"):
+                    summary = d["AbstractText"]
+                    sources.append({
+                        "name": d.get("AbstractSource", "DuckDuckGo"),
+                        "url": d.get("AbstractURL", "#"),
+                        "title": d.get("Heading", query),
+                        "snippet": d["AbstractText"][:250],
+                    })
+                for t in d.get("RelatedTopics", [])[:3]:
+                    if isinstance(t, dict) and t.get("FirstURL") and t.get("Text"):
+                        sources.append({
+                            "name": "DuckDuckGo",
+                            "url": t["FirstURL"],
+                            "title": t["Text"][:80],
+                            "snippet": t["Text"][:200],
+                        })
         except Exception:
             pass
 
-        if not results:
-            results.append({
-                "name": "Search",
-                "url": f"https://www.google.com/search?q={search_query}",
-                "snippet": f"Information about: {query}"
-            })
+    if not sources:
+        sources.append({
+            "name": "Google",
+            "url": f"https://www.google.com/search?q={quote_plus(query)}",
+            "title": f"Search: {query}",
+            "snippet": "No direct results. Search Google for more.",
+        })
 
-        return {
-            "sources": results[:5],
-            "summary": summary
-        }
-    except Exception as e:
-        print(f"Search error: {e}")
-        return {
-            "sources": [{
-                "name": "Search",
-                "url": f"https://www.google.com/search?q={quote_plus(query)}",
-                "snippet": f"Information about: {query}"
-            }],
-            "summary": ""
-        }
+    return {"sources": sources, "summary": summary}
 
-class VerificationResult:
-    def __init__(self, agent_type: str, result: Dict[str, Any], confidence: int,
-                 sources: List[Dict[str, Any]], explanation: str):
-        self.agent_type = agent_type
-        self.result = result
-        self.confidence = confidence
-        self.sources = sources
-        self.explanation = explanation
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "agentType": self.agent_type,
-            "result": self.result,
-            "confidence": self.confidence,
-            "sources": self.sources,
-            "explanation": self.explanation,
-        }
 
-class MultiAgentVerificationSystem:
-    def __init__(self):
-        self.llm = get_gemini_llm()
-    
-    def _parse_json_output(self, output: str) -> Optional[Dict[str, Any]]:
-        """Extract JSON from LLM output."""
-        try:
-            json_match = re.search(r'\{[\s\S]*\}', output)
-            if json_match:
-                return json.loads(json_match.group())
-        except json.JSONDecodeError:
-            pass
+def collect_evidence(claim_text: str, category: str) -> Dict[str, Any]:
+    """Run multiple search queries to gather comprehensive evidence."""
+    queries = [
+        claim_text,
+        f'"{claim_text}" fact check',
+        f"{claim_text} {category} true or false",
+    ]
+
+    all_sources: List[Dict[str, str]] = []
+    all_snippets: List[str] = []
+    seen_urls = set()
+
+    for q in queries:
+        result = search_with_serpapi(q, num=4)
+        for src in result["sources"]:
+            if src["url"] not in seen_urls:
+                seen_urls.add(src["url"])
+                all_sources.append(src)
+                if src.get("snippet"):
+                    all_snippets.append(src["snippet"])
+
+    evidence_text = "\n".join([
+        f"Source: {s['name']} ({s['url']})\nTitle: {s['title']}\nExcerpt: {s['snippet']}\n"
+        for s in all_sources[:8]
+    ])
+
+    print(f"[evidence] Collected {len(all_sources)} unique sources, {len(all_snippets)} snippets")
+    return {
+        "sources": all_sources,
+        "snippets": all_snippets,
+        "evidence_text": evidence_text,
+    }
+
+
+# ============================================================================
+# STEP 2: AI Analysis with Google Gemini (direct API — reliable)
+# ============================================================================
+
+def analyze_with_gemini(claim_text: str, category: str, evidence_text: str) -> Optional[Dict[str, Any]]:
+    """Use Google Gemini API directly for reliable AI analysis."""
+    if not GOOGLE_API_KEY:
+        print("[gemini] ⚠ No GOOGLE_API_KEY — skipping AI analysis")
         return None
-    
-    def verify_claim(self, claim_text: str, claim_category: str, sources: List[Any]) -> Dict[str, Any]:
-        """Verify a claim using CrewAI agents with Google Gemini."""
-        if not GOOGLE_API_KEY:
-            raise ValueError("Google API key not configured")
-        
-        llm = self.llm or get_gemini_llm()
-        if not llm:
-            raise ValueError("Could not initialize Gemini LLM")
-        
-        results: List[VerificationResult] = []
-        all_used_sources: List[Dict[str, str]] = []
-        
-        try:
-            data_collection_agent = Agent(
-                role="Data Collection Specialist",
-                goal="Identify relevant search terms and data points to verify claims",
-                backstory="Expert at analyzing claims and generating targeted search queries to verify information",
-                verbose=False,
-                allow_delegation=False,
-                llm=llm,
-            )
-            
-            data_collection_task = Task(
-                description=f"""Analyze this claim and generate search terms:
-Claim: "{claim_text}"
-Category: {claim_category}
 
-Return ONLY JSON:
-{{
-  "searchTerms": ["term1", "term2", "term3"],
-  "confidence": 75
-}}""",
-                expected_output="JSON with search terms",
-                agent=data_collection_agent,
-            )
-            
-            data_crew = Crew(
-                agents=[data_collection_agent],
-                tasks=[data_collection_task],
-                verbose=False,
-            )
-            
-            data_output = str(data_crew.kickoff())
-            
-            search_terms = [claim_text[:50]]
-            parsed_data = self._parse_json_output(data_output)
-            if parsed_data and "searchTerms" in parsed_data:
-                search_terms = parsed_data["searchTerms"]
-            
-            results.append(VerificationResult(
-                agent_type="data_collection",
-                result={"searchTerms": search_terms},
-                confidence=70,
-                sources=[],
-                explanation=f"Generated search terms: {', '.join(search_terms)}",
-            ))
-            
-            for term in search_terms[:3]:
-                search_result = search_facts(term)
-                all_used_sources.extend(search_result["sources"])
-            
-            search_context = "\n".join([
-                f"- {s['name']}: {s['snippet']}" for s in all_used_sources
-            ])
-            
-            fact_verification_agent = Agent(
-                role="Fact Verification Specialist",
-                goal="Determine if claims are factually VALID or INVALID based on evidence",
-                backstory="Expert fact-checker who provides definitive verdicts based on search evidence",
-                verbose=False,
-                allow_delegation=False,
-                llm=llm,
-            )
-            
-            fact_verification_task = Task(
-                description=f"""DETERMINE IF THIS CLAIM IS VALID OR INVALID AND RATE ITS CREDIBILITY.
+    try:
+        import google.generativeai as genai
+        genai.configure(api_key=GOOGLE_API_KEY)
+        model = genai.GenerativeModel("gemini-2.0-flash")
+
+        prompt = f"""You are a senior fact-checker at a major news organization. Analyze this claim against the real web evidence and provide a thorough verification.
 
 CLAIM: "{claim_text}"
+CATEGORY: {category}
 
-SEARCH EVIDENCE:
-{search_context}
+WEB EVIDENCE:
+{evidence_text}
 
-YOU MUST CHOOSE: VALID or INVALID. Commit to ONE answer.
+INSTRUCTIONS:
+1. Carefully compare the claim against ALL the evidence provided
+2. Determine if the claim is TRUE (supported by evidence) or FALSE (contradicted by evidence)
+3. Assign a credibility score from 0-100:
+   - 0-20: Clearly false, debunked by reliable sources
+   - 21-40: Likely false, little supporting evidence
+   - 41-60: Uncertain/partially true, mixed evidence
+   - 61-80: Likely true, some supporting evidence
+   - 81-100: Confirmed true by multiple reliable sources
+4. Write a detailed verification summary explaining your reasoning
+5. Cite specific sources from the evidence
 
-Then assign a CREDIBILITY SCORE (0-100) that represents how credible the CLAIM ITSELF is:
-- For VALID claims: 60-100 (higher score = more evidence supports it)
-- For INVALID claims: 0-30 (lower score = strong evidence against it)
-
-Return ONLY JSON (no markdown):
+Respond with ONLY valid JSON (no markdown code blocks):
 {{
-  "verdict": "VALID" or "INVALID",
-  "isValid": true or false,
-  "credibilityScore": number (0-100, represents claim credibility not analysis confidence),
-  "reasoning": "explain your verdict",
-  "confidence": number (50-100, your confidence in the analysis)
-}}""",
-                expected_output="JSON with definitive verdict",
-                agent=fact_verification_agent,
-            )
-            
-            verification_crew = Crew(
-                agents=[fact_verification_agent],
-                tasks=[fact_verification_task],
-                verbose=False,
-            )
-            
+  "verdict": "TRUE" or "FALSE",
+  "credibilityScore": <number 0-100>,
+  "verificationSummary": "<detailed 3-4 sentence explanation of what the evidence shows, citing specific sources>",
+  "reasoning": "<2-3 sentence reasoning for the verdict>",
+  "confidence": <number 50-100>,
+  "keySources": ["<source name that supports/contradicts>"],
+  "publicGuidance": "<1-2 sentence practical advice for the public about this claim>"
+}}"""
+
+        print("[gemini] 🤖 Sending claim to Gemini for analysis...")
+
+        # Retry with backoff for rate limits
+        raw = None
+        for attempt in range(3):
             try:
-                verification_output = str(verification_crew.kickoff())
-            except Exception as api_error:
-                print(f"AI API error during verification: {api_error}")
-                verification_output = json.dumps({
-                    "verdict": "VALID" if search_context else "INVALID",
-                    "isValid": bool(search_context),
-                    "credibilityScore": 60 if search_context else 40,
-                    "reasoning": "Claim verified through search results" if search_context else "Insufficient evidence",
-                    "confidence": 60
-                })
-            
-            verification_result = {
-                "verdict": "INVALID",
-                "isValid": False,
-                "credibilityScore": 30,
-                "reasoning": "Unable to verify",
-                "confidence": 50
-            }
-            
-            parsed_verification = self._parse_json_output(verification_output)
-            if parsed_verification:
-                verification_result = parsed_verification
-            
-            if verification_result.get("verdict") not in ["VALID", "INVALID"]:
-                verification_result["verdict"] = "VALID" if verification_result.get("credibilityScore", 0) >= 50 else "INVALID"
-            verification_result["isValid"] = verification_result["verdict"] == "VALID"
-            if verification_result.get("confidence", 0) < 50:
-                verification_result["confidence"] = 50
-            
-            unique_sources = {}
-            for s in all_used_sources:
-                if s["url"] not in unique_sources:
-                    unique_sources[s["url"]] = s
-            unique_sources_list = list(unique_sources.values())[:5]
-            
-            results.append(VerificationResult(
-                agent_type="fact_verification",
-                result=verification_result,
-                confidence=verification_result.get("confidence", 50),
-                sources=[{"name": s["name"], "url": s["url"], "type": "web"} for s in unique_sources_list],
-                explanation=verification_result.get("reasoning", "Verification complete"),
-            ))
-            
-            contextual_agent = Agent(
-                role="Public Communication Expert",
-                goal="Create clear public-friendly explanations of verification results",
-                backstory="Expert at translating verification results into simple, actionable public guidance",
-                verbose=False,
-                allow_delegation=False,
-                llm=llm,
-            )
-            
-            explanation_task = Task(
-                description=f"""Create a public explanation:
+                response = model.generate_content(prompt)
+                raw = response.text.strip()
+                print(f"[gemini] Raw response length: {len(raw)} chars")
+                break
+            except Exception as retry_err:
+                err_str = str(retry_err).lower()
+                if "429" in err_str or "rate" in err_str or "quota" in err_str or "resource" in err_str:
+                    wait = (attempt + 1) * 10
+                    print(f"[gemini] ⚠ Rate limited, retrying in {wait}s (attempt {attempt+1}/3)...")
+                    import time
+                    time.sleep(wait)
+                else:
+                    print(f"[gemini] ❌ Non-retryable error: {retry_err}")
+                    return None
 
-Claim: "{claim_text}"
-Verdict: {verification_result["verdict"]}
-Credibility: {verification_result.get("credibilityScore", 50)}/100
+        if not raw:
+            print("[gemini] ❌ All retry attempts failed")
+            return None
 
-Return ONLY JSON:
+        # Parse JSON from response
+        parsed = _extract_json(raw)
+        if parsed and "credibilityScore" in parsed:
+            # Normalize
+            parsed["credibilityScore"] = max(0, min(100, int(parsed["credibilityScore"])))
+            parsed["confidence"] = max(50, min(100, int(parsed.get("confidence", 75))))
+            parsed["isValid"] = parsed.get("verdict", "FALSE") == "TRUE"
+            print(f"[gemini] ✅ Analysis complete: {parsed['verdict']} (score: {parsed['credibilityScore']})")
+            return parsed
+
+        print(f"[gemini] ⚠ Could not parse JSON, raw: {raw[:200]}")
+        return None
+
+    except Exception as e:
+        print(f"[gemini] ❌ Error: {e}")
+        traceback.print_exc()
+        return None
+
+
+# ============================================================================
+# STEP 3: CrewAI Multi-Agent Verification
+# ============================================================================
+
+def verify_with_crewai(claim_text: str, category: str, evidence_text: str, sources: List[Dict]) -> Optional[Dict[str, Any]]:
+    """Use CrewAI multi-agent system with Gemini for verification."""
+    if not GOOGLE_API_KEY:
+        print("[crewai] ⚠ No GOOGLE_API_KEY — skipping CrewAI")
+        return None
+
+    try:
+        from crewai import Agent, Task, Crew, LLM
+
+        llm = LLM(
+            model="gemini/gemini-2.0-flash",
+            api_key=GOOGLE_API_KEY,
+            temperature=0.3,
+        )
+        print("[crewai] ✅ LLM initialized")
+
+        # --- Agent 1: Fact Checker ---
+        fact_checker = Agent(
+            role="Senior Fact-Checking Analyst",
+            goal="Determine if a claim is TRUE or FALSE by analyzing real web evidence thoroughly",
+            backstory=(
+                "You are a veteran fact-checker with 15 years of experience at Reuters. "
+                "You meticulously cross-reference claims against multiple credible sources. "
+                "You never make assumptions — you follow the evidence."
+            ),
+            verbose=False,
+            allow_delegation=False,
+            llm=llm,
+        )
+
+        fact_task = Task(
+            description=f"""Analyze this claim against web evidence and determine TRUE or FALSE.
+
+CLAIM: "{claim_text}"
+CATEGORY: {category}
+
+EVIDENCE FROM WEB SEARCH:
+{evidence_text}
+
+Provide your analysis. You MUST respond with ONLY this JSON:
 {{
-  "summary": "1-2 sentence summary",
-  "verdict": "VALID" or "INVALID",
-  "explanation": "public explanation",
-  "publicGuidance": "what to do",
-  "confidence": 80
+  "verdict": "TRUE" or "FALSE",
+  "credibilityScore": <0-100>,
+  "reasoning": "<3-4 detailed sentences explaining your verdict, citing specific sources from the evidence>",
+  "confidence": <50-100>,
+  "keySources": ["<source1>", "<source2>"]
 }}""",
-                expected_output="JSON with public summary",
-                agent=contextual_agent,
-            )
-            
-            explanation_crew = Crew(
-                agents=[contextual_agent],
-                tasks=[explanation_task],
-                verbose=False,
-            )
-            
+            expected_output="JSON object with verdict, credibilityScore, reasoning, confidence, and keySources",
+            agent=fact_checker,
+        )
+
+        # --- Agent 2: Public Communication ---
+        communicator = Agent(
+            role="Public Communication Specialist",
+            goal="Translate fact-check results into clear, accessible public summaries",
+            backstory=(
+                "You are a science communicator and journalist who specializes in making "
+                "complex verification results understandable to everyday people. "
+                "You always cite sources and provide actionable guidance."
+            ),
+            verbose=False,
+            allow_delegation=False,
+            llm=llm,
+        )
+
+        comm_task = Task(
+            description=f"""Based on the fact-check analysis, write a public-friendly verification summary.
+
+CLAIM: "{claim_text}"
+CATEGORY: {category}
+
+EVIDENCE:
+{evidence_text}
+
+Write a detailed, helpful summary. You MUST respond with ONLY this JSON:
+{{
+  "verificationSummary": "<3-4 sentence summary explaining what the evidence shows about this claim, citing specific sources and facts>",
+  "publicGuidance": "<1-2 practical sentences advising the public>",
+  "explanation": "<detailed paragraph about the verification process and findings>"
+}}""",
+            expected_output="JSON object with verificationSummary, publicGuidance, and explanation",
+            agent=communicator,
+        )
+
+        # Run the crew
+        crew = Crew(
+            agents=[fact_checker, communicator],
+            tasks=[fact_task, comm_task],
+            verbose=False,
+        )
+
+        print("[crewai] 🚀 Running multi-agent verification crew...")
+        
+        # Retry with backoff for rate limits
+        crew_output = None
+        for attempt in range(3):
             try:
-                explanation_output = str(explanation_crew.kickoff())
-            except Exception as api_error:
-                print(f"AI API error during explanation: {api_error}")
-                explanation_output = json.dumps({
-                    "summary": f"This claim is {verification_result['verdict']}.",
-                    "verdict": verification_result["verdict"],
-                    "explanation": f"Based on available evidence, this claim has been marked as {verification_result['verdict']}.",
-                    "publicGuidance": "Refer to official sources for more information.",
-                    "confidence": 70
-                })
-            
-            explanation_result = {
-                "summary": f"This claim is {verification_result['verdict']}.",
-                "verdict": verification_result["verdict"],
-                "explanation": "Verification complete.",
-                "publicGuidance": "Refer to official sources.",
-                "confidence": 70
-            }
-            
-            parsed_explanation = self._parse_json_output(explanation_output)
-            if parsed_explanation:
-                explanation_result = parsed_explanation
-            
-            if not explanation_result.get("verdict"):
-                explanation_result["verdict"] = verification_result["verdict"]
-            
-            results.append(VerificationResult(
-                agent_type="contextual_explanation",
-                result=explanation_result,
-                confidence=explanation_result.get("confidence", 80),
-                sources=unique_sources_list,
-                explanation=explanation_result.get("summary", "Verification complete"),
-            ))
-            
-            is_valid = verification_result["verdict"] == "VALID"
-            # Use the agent's credibility score directly (should already be in correct range)
-            final_score = verification_result.get("credibilityScore", 50)
-            
-            # Ensure score is within valid range (0-100)
-            final_score = max(0, min(100, final_score))
-            
-            return {
-                "verificationResults": [r.to_dict() for r in results],
-                "finalStatus": "verified" if is_valid else "false",
-                "credibilityScore": round(final_score),
-                "isValid": is_valid,
-                "usedSources": [{"name": s["name"], "url": s["url"], "type": "web"} for s in unique_sources_list],
-            }
-            
-        except Exception as e:
-            print(f"Crew verification error: {e}")
-            return {
-                "verificationResults": [{
-                    "agentType": "fact_verification",
-                    "result": {
-                        "verdict": "INVALID",
-                        "isValid": False,
-                        "credibilityScore": 30,
-                        "reasoning": "System error during verification",
-                        "confidence": 50
-                    },
-                    "confidence": 50,
-                    "sources": [],
-                    "explanation": "Verification could not be completed due to system limitations"
-                }],
-                "finalStatus": "false",
-                "credibilityScore": 30,
-                "isValid": False,
-                "usedSources": []
-            }
+                crew_output = crew.kickoff()
+                break
+            except Exception as retry_err:
+                err_str = str(retry_err).lower()
+                if "429" in err_str or "rate" in err_str or "quota" in err_str or "resource" in err_str or "clienterror" in err_str:
+                    wait = (attempt + 1) * 20
+                    print(f"[crewai] ⚠ Rate limited, retrying in {wait}s (attempt {attempt+1}/3)...")
+                    import time
+                    time.sleep(wait)
+                else:
+                    print(f"[crewai] ❌ Non-retryable error: {retry_err}")
+                    return None
+                    
+        if not crew_output:
+            print("[crewai] ❌ All retry attempts failed")
+            return None
+
+        # Parse results from both tasks
+        fact_raw = str(fact_task.output) if fact_task.output else ""
+        comm_raw = str(comm_task.output) if comm_task.output else ""
+
+        print(f"[crewai] Fact output: {fact_raw[:200]}")
+        print(f"[crewai] Comm output: {comm_raw[:200]}")
+
+        fact_result = _extract_json(fact_raw)
+        comm_result = _extract_json(comm_raw)
+
+        if fact_result and "credibilityScore" in fact_result:
+            # Merge communication results
+            if comm_result:
+                fact_result["verificationSummary"] = comm_result.get("verificationSummary", fact_result.get("reasoning", ""))
+                fact_result["publicGuidance"] = comm_result.get("publicGuidance", "Verify with trusted sources before sharing.")
+                fact_result["explanation"] = comm_result.get("explanation", "")
+
+            fact_result["credibilityScore"] = max(0, min(100, int(fact_result["credibilityScore"])))
+            fact_result["confidence"] = max(50, min(100, int(fact_result.get("confidence", 75))))
+            fact_result["isValid"] = fact_result.get("verdict", "FALSE") == "TRUE"
+            print(f"[crewai] ✅ Crew complete: {fact_result['verdict']} (score: {fact_result['credibilityScore']})")
+            return fact_result
+
+        print(f"[crewai] ⚠ Could not parse crew output")
+        return None
+
+    except Exception as e:
+        print(f"[crewai] ❌ Error: {e}")
+        traceback.print_exc()
+        return None
+
+
+# ============================================================================
+# Utility
+# ============================================================================
+
+def _extract_json(text: str) -> Optional[Dict[str, Any]]:
+    """Extract JSON from text that may contain markdown code blocks."""
+    if not text:
+        return None
+    try:
+        # Try markdown code block first
+        m = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', text)
+        if m:
+            return json.loads(m.group(1))
+        # Try raw JSON
+        m = re.search(r'\{[\s\S]*\}', text)
+        if m:
+            return json.loads(m.group())
+    except json.JSONDecodeError:
+        pass
+    return None
+
+
+# ============================================================================
+# Main Verification Orchestrator
+# ============================================================================
+
+class MultiAgentVerificationSystem:
+    def verify_claim(self, claim_text: str, claim_category: str, sources: List[Any]) -> Dict[str, Any]:
+        """
+        Full verification pipeline:
+        1. Collect web evidence via SerpAPI
+        2. Try CrewAI multi-agent analysis (preferred)
+        3. Fall back to direct Gemini API if CrewAI fails
+        4. Fall back to search-only analysis if both fail
+        """
+        print(f"\n{'='*60}")
+        print(f"[pipeline] Starting verification: {claim_text[:60]}...")
+        print(f"[pipeline] Category: {claim_category}")
+        print(f"[pipeline] GOOGLE_API_KEY: {'✅ set' if GOOGLE_API_KEY else '❌ missing'}")
+        print(f"[pipeline] SERPAPI_API_KEY: {'✅ set' if SERPAPI_API_KEY else '❌ missing'}")
+        print(f"{'='*60}")
+
+        # ---- Step 1: Collect evidence ----
+        evidence = collect_evidence(claim_text, claim_category)
+        web_sources = evidence["sources"]
+        evidence_text = evidence["evidence_text"]
+
+        verification_results = []
+        used_sources = [{"name": s["name"], "url": s["url"], "type": "web"} for s in web_sources[:5]]
+
+        # Data collection agent result
+        verification_results.append({
+            "agentType": "data_collection",
+            "result": {"sourcesFound": len(web_sources), "searchQueries": 3},
+            "confidence": 90,
+            "sources": used_sources,
+            "explanation": f"Collected {len(web_sources)} sources from SerpAPI web search across 3 different queries related to the claim.",
+        })
+
+        # ---- Step 2: AI Analysis (try CrewAI first, then direct Gemini) ----
+        ai_result = None
+
+        # Try CrewAI
+        print("\n[pipeline] Attempting CrewAI multi-agent analysis...")
+        ai_result = verify_with_crewai(claim_text, claim_category, evidence_text, web_sources)
+
+        # Fallback to direct Gemini
+        if not ai_result:
+            print("[pipeline] CrewAI unavailable, using direct Gemini API...")
+            ai_result = analyze_with_gemini(claim_text, claim_category, evidence_text)
+
+        # ---- Step 3: Build final output ----
+        if ai_result:
+            # AI analysis succeeded
+            is_valid = ai_result.get("isValid", False)
+            score = ai_result["credibilityScore"]
+            verdict = ai_result.get("verdict", "FALSE")
+
+            verification_summary = ai_result.get("verificationSummary", "") or ai_result.get("reasoning", "")
+            public_guidance = ai_result.get("publicGuidance", "Always verify claims with official sources.")
+            explanation = ai_result.get("explanation", "") or ai_result.get("reasoning", "")
+
+            # Fact verification agent
+            verification_results.append({
+                "agentType": "fact_verification",
+                "result": {
+                    "verdict": verdict,
+                    "isValid": is_valid,
+                    "credibilityScore": score,
+                    "reasoning": ai_result.get("reasoning", verification_summary),
+                },
+                "confidence": ai_result.get("confidence", 75),
+                "sources": used_sources,
+                "explanation": ai_result.get("reasoning", verification_summary),
+            })
+
+            # Contextual explanation agent
+            verification_results.append({
+                "agentType": "contextual_explanation",
+                "result": {
+                    "summary": verification_summary,
+                    "verdict": verdict,
+                    "explanation": explanation,
+                    "publicGuidance": public_guidance,
+                },
+                "confidence": ai_result.get("confidence", 75),
+                "sources": used_sources,
+                "explanation": verification_summary,
+            })
+
+            final_status = "verified" if is_valid else "false"
+
+        else:
+            # Complete fallback — no AI available
+            print("[pipeline] ⚠ No AI analysis available, using evidence-based fallback")
+            score, is_valid, final_status, verification_summary = self._evidence_fallback(
+                claim_text, evidence["snippets"]
+            )
+
+            verification_results.append({
+                "agentType": "fact_verification",
+                "result": {
+                    "verdict": "TRUE" if is_valid else "FALSE",
+                    "isValid": is_valid,
+                    "credibilityScore": score,
+                    "reasoning": verification_summary,
+                },
+                "confidence": 50,
+                "sources": used_sources,
+                "explanation": verification_summary,
+            })
+
+            verification_results.append({
+                "agentType": "contextual_explanation",
+                "result": {
+                    "summary": verification_summary,
+                    "verdict": "TRUE" if is_valid else "FALSE",
+                    "explanation": verification_summary,
+                    "publicGuidance": "This claim was checked against web sources. Verify with official sources before sharing.",
+                },
+                "confidence": 50,
+                "sources": used_sources,
+                "explanation": verification_summary,
+            })
+
+        final = {
+            "verificationResults": verification_results,
+            "finalStatus": final_status,
+            "credibilityScore": score,
+            "isValid": is_valid,
+            "usedSources": used_sources,
+        }
+
+        print(f"\n[pipeline] ✅ FINAL: status={final_status}, score={score}, sources={len(used_sources)}")
+        print(f"{'='*60}\n")
+        return final
+
+    def _evidence_fallback(self, claim_text: str, snippets: List[str]) -> tuple:
+        """Fallback scoring when no AI is available — uses keyword matching."""
+        claim_words = set(claim_text.lower().split())
+        relevant = 0
+        for s in snippets:
+            overlap = len(claim_words & set(s.lower().split()))
+            if overlap >= 3:
+                relevant += 1
+
+        if relevant >= 4:
+            return 60, True, "verified", f"Multiple web sources ({relevant}) contain information consistent with this claim. While AI analysis was unavailable, the volume of relevant sources suggests this claim has merit."
+        elif relevant >= 2:
+            return 40, False, "disputed", f"Some web sources ({relevant}) reference this topic, but the evidence is inconclusive. This claim requires further verification from official sources."
+        else:
+            return 20, False, "false", f"Very few web sources ({relevant}) contain information related to this claim. The lack of supporting evidence suggests this claim is unsubstantiated or false."
+
 
 verification_system = MultiAgentVerificationSystem()
